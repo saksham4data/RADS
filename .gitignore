@@ -22,6 +22,10 @@ docs/
 data/*
 !data/splits/
 
+# External datasets and benchmark code (large, downloaded locally, never committed)
+# Covered by data/* above; listed explicitly so intent is clear.
+data/external/
+
 # Model weights and checkpoints
 models/
 *.pt

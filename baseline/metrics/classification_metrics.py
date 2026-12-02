@@ -73,6 +73,27 @@ class MetricsTracker:
         self._all_targets.clear()
         self._all_confidences.clear()
 
+    def _positive_class_index(self) -> int:
+        """Index of the positive class for binary AUROC.
+
+        The positive class is always ``"accident"``, regardless of the
+        order in which ``class_names`` is passed. The softmax column and
+        the target label used for AUROC are both tied to this index, so
+        the reported AUROC is the accident-positive value and never its
+        ``1 - x`` complement.
+
+        If no class is named ``"accident"`` (case-insensitive), the
+        conventional positive class (index 1) is used as a fallback.
+        """
+        for i, name in enumerate(self.class_names):
+            if name.strip().lower() == "accident":
+                return i
+        logger.warning(
+            "No class named 'accident' in %s; AUROC falls back to the "
+            "index-1 positive class.", self.class_names,
+        )
+        return 1
+
     def update(
         self,
         predictions: torch.Tensor,
@@ -114,8 +135,10 @@ class MetricsTracker:
         -----
         AUROC is only included when confidence scores have been
         supplied via ``update(..., confidences=...)``.  For binary
-        classification the standard positive-class score is used;
-        for multiclass the macro one-vs-rest AUROC is computed.
+        classification the positive class is always ``"accident"``
+        (see ``_positive_class_index``), so the value does not depend
+        on the order of ``class_names``; for multiclass the macro
+        one-vs-rest AUROC is computed.
         """
         if len(self._all_preds) == 0:
             logger.warning("MetricsTracker.compute() called with no data.")
@@ -170,8 +193,14 @@ class MetricsTracker:
             probs = np.array(self._all_confidences)  # [N, C]
             try:
                 if num_classes == 2:
-                    # Binary: use positive-class (index 1) probability by default
-                    auroc = roc_auc_score(targets, probs[:, 1])
+                    # Binary: the positive class is always "accident".
+                    # Tie both the target label and the score column to
+                    # the accident index so the AUROC is accident-positive
+                    # regardless of class_names order (never its 1 - x
+                    # complement).
+                    pos_idx = self._positive_class_index()
+                    y_true = (targets == pos_idx).astype(int)
+                    auroc = roc_auc_score(y_true, probs[:, pos_idx])
                 else:
                     # Multiclass: macro OvR
                     auroc = roc_auc_score(
