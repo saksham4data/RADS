@@ -48,8 +48,23 @@ COORDINATE_SPACE_PIXEL_XYXY = "pixel_xyxy"
 # Layout of data/raw/picekl relative to the raw root (forward slashes; the real
 # videos sit directly under real_videos/, the synthetic ones under
 # synthetic_videos/videos/<type>/). See agents/DATA_DEV.md "Data facts".
+#
+# The mounted Kaggle raw dataset nests the real videos one level deeper, at
+# real_videos/real_videos/*.mp4. ``enumerate_videos`` auto-detects that extra
+# level, but the canonical ``rel_path`` it returns is ALWAYS real_videos/<name>
+# (the flat form) so the output_key and the metadata ``path`` column key
+# identically regardless of the physical layout; the deeper on-disk location is
+# carried separately as ``disk_rel`` for opening the file.
 REAL_SUBDIR = "real_videos"
+REAL_SUBDIR_NESTED = "real_videos/real_videos"
 SYNTH_SUBDIR = "synthetic_videos/videos"
+
+# Expected discovered counts for the full ACCIDENT dataset (PLAN.md P3.2 / P2.1).
+# The path-probe cell asserts the total so a wrong mount or an unresolved nesting
+# fails loudly before the GPU loop rather than silently caching a partial set.
+REAL_VIDEO_COUNT = 2027
+SYNTH_VIDEO_COUNT = 2211
+EXPECTED_VIDEO_COUNT = REAL_VIDEO_COUNT + SYNTH_VIDEO_COUNT  # 4238
 
 # Rounding applied when a frame record is built. Sub-pixel/zero-tolerance for the
 # purpose of the P3.2 "boxes within tolerance" re-run check, but it shrinks the
@@ -176,21 +191,56 @@ def _list_mp4(directory: str) -> List[str]:
     )
 
 
+def find_real_videos(raw_root: str) -> Tuple[str, List[str]]:
+    """Locate the real-videos directory, tolerant of the extra Kaggle nesting.
+
+    Returns ``(disk_prefix, names)`` where ``disk_prefix`` is the directory,
+    relative to ``raw_root`` (forward slashes), that actually holds the real
+    ``.mp4`` files, and ``names`` is the sorted list of those filenames.
+
+    The mounted raw dataset may store the real videos either flat at
+    ``<root>/real_videos/*.mp4`` or one level deeper at
+    ``<root>/real_videos/real_videos/*.mp4``. The nested directory wins only when
+    it directly contains ``.mp4`` files; otherwise the flat directory is used.
+    (If both levels held ``.mp4`` files the layout would be ambiguous; the
+    path-probe count assertion in the notebook would then fail loudly. In the
+    real dataset only one level holds the videos.) The canonical ``rel_path`` the
+    caller stores is unaffected: it is always ``real_videos/<name>``.
+    """
+    nested_names = _list_mp4(os.path.join(raw_root, "real_videos", "real_videos"))
+    if nested_names:
+        return REAL_SUBDIR_NESTED, nested_names
+    return REAL_SUBDIR, _list_mp4(os.path.join(raw_root, REAL_SUBDIR))
+
+
 def enumerate_videos(raw_root: str) -> List[Dict[str, Any]]:
     """Enumerate every real and synthetic video under ``raw_root``.
 
     Returns a deterministic, sorted list of records
-    ``{"rel_path": <forward-slash path relative to raw_root>, "is_synthetic": bool}``.
-    Real videos come from ``real_videos/*.mp4``; synthetic from
-    ``synthetic_videos/videos/<type>/*.mp4``. ``rel_path`` always uses forward
-    slashes so it matches the metadata CSV ``path`` / ``rgb_path`` columns and is
-    stable across operating systems.
+    ``{"rel_path": <canonical forward-slash key>, "disk_rel": <on-disk path>,
+    "is_synthetic": bool}``. Real videos come from ``real_videos/*.mp4`` (or the
+    nested ``real_videos/real_videos/*.mp4`` on Kaggle, auto-detected by
+    :func:`find_real_videos`); synthetic from
+    ``synthetic_videos/videos/<type>/*.mp4``.
+
+    ``rel_path`` is the canonical key used for the output filename and to match
+    the metadata CSV ``path`` / ``rgb_path`` columns; for real videos it is always
+    ``real_videos/<name>`` regardless of the physical nesting, so a later re-run
+    keys identically. ``disk_rel`` is the path relative to ``raw_root`` used to
+    actually open the file (it differs from ``rel_path`` only when the real videos
+    are nested). Both always use forward slashes.
     """
     videos: List[Dict[str, Any]] = []
 
-    real_dir = os.path.join(raw_root, REAL_SUBDIR)
-    for name in _list_mp4(real_dir):
-        videos.append({"rel_path": f"{REAL_SUBDIR}/{name}", "is_synthetic": False})
+    real_prefix, real_names = find_real_videos(raw_root)
+    for name in real_names:
+        videos.append(
+            {
+                "rel_path": f"{REAL_SUBDIR}/{name}",
+                "disk_rel": f"{real_prefix}/{name}",
+                "is_synthetic": False,
+            }
+        )
 
     synth_root = os.path.join(raw_root, *SYNTH_SUBDIR.split("/"))
     if os.path.isdir(synth_root):
@@ -199,8 +249,9 @@ def enumerate_videos(raw_root: str) -> List[Dict[str, Any]]:
             if os.path.isdir(os.path.join(synth_root, name))
         ):
             for name in _list_mp4(os.path.join(synth_root, sub)):
+                rel = f"{SYNTH_SUBDIR}/{sub}/{name}"
                 videos.append(
-                    {"rel_path": f"{SYNTH_SUBDIR}/{sub}/{name}", "is_synthetic": True}
+                    {"rel_path": rel, "disk_rel": rel, "is_synthetic": True}
                 )
 
     videos.sort(key=lambda v: v["rel_path"])
@@ -286,6 +337,196 @@ def load_failures(failures_path: str) -> List[Dict[str, Any]]:
             if line:
                 out.append(json.loads(line))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Cross-session checkpointing (Kaggle Dataset)
+# ---------------------------------------------------------------------------
+#
+# Kaggle only persists /kaggle/working when a run FULLY COMPLETES; a cancelled or
+# timed-out run discards it. So the notebook periodically publishes OUT_DIR to a
+# private Kaggle Dataset (the "partial checkpoint") and, at startup, restores that
+# dataset back into OUT_DIR before the resume scan. The Kaggle API calls live in
+# the notebook (so this module stays importable without the ``kaggle`` package);
+# the pure, GPU-free, network-free pieces mirrored here are: deciding when to
+# checkpoint, the dataset-metadata document the API needs, and the safe restore
+# copy that never clobbers a newer local file with an older checkpoint copy.
+
+def should_checkpoint(n_completed_this_run: int, interval: int = 250) -> bool:
+    """True when a periodic checkpoint is due after completing a video.
+
+    Checkpoint every ``interval`` videos completed in the current run (the final
+    checkpoint at the end of the loop is published unconditionally by the
+    notebook, so this only governs the periodic in-loop pushes). ``interval <= 0``
+    disables periodic checkpoints.
+    """
+    return interval > 0 and n_completed_this_run > 0 and n_completed_this_run % interval == 0
+
+
+def dataset_metadata(dataset_id: str, title: Optional[str] = None) -> Dict[str, Any]:
+    """The ``dataset-metadata.json`` content for the partial checkpoint dataset.
+
+    ``dataset_id`` is ``"<owner>/<slug>"`` (the Kaggle dataset ref). The Kaggle
+    API reads this file from the folder it uploads. Pure: the notebook writes the
+    returned dict next to OUT_DIR before calling ``dataset_create_new`` /
+    ``dataset_create_version``.
+    """
+    if "/" not in dataset_id:
+        raise ValueError(f"dataset_id must be '<owner>/<slug>', got {dataset_id!r}")
+    slug = dataset_id.split("/")[-1]
+    return {
+        "title": title or slug,
+        "id": dataset_id,
+        "licenses": [{"name": "CC0-1.0"}],
+    }
+
+
+def restore_checkpoint_dir(src_dir: Optional[str], dst_dir: str) -> Tuple[int, int]:
+    """Copy a restored checkpoint from ``src_dir`` into ``dst_dir`` for resume.
+
+    Walks ``src_dir`` recursively and brings each file into the matching place
+    under ``dst_dir``, but only when the destination is missing or the source is
+    strictly newer (by mtime). This makes the restore:
+      - safe when ``src_dir`` is absent/None (a fresh run): a no-op, returning
+        ``(0, 0)``;
+      - non-destructive: a file written locally THIS session (hence newer) is
+        never overwritten by an older checkpoint copy.
+
+    Kaggle AUTO-DECOMPRESSES the uploaded per-video ``*.mp4.json.gz`` files into
+    plain ``*.mp4.json`` on the published dataset, so a fresh session's restore
+    sees the decompressed form. ``output_key``/``is_completed``/``read_record``
+    all expect the canonical gzipped ``*.mp4.json.gz``; copying the plain
+    ``*.mp4.json`` verbatim would leave a file the resume scan cannot recognise,
+    so every completed video would be re-processed. Therefore a decompressed
+    ``*.mp4.json`` source is RE-GZIPPED into ``dst/<name>.gz`` (the canonical
+    :func:`output_key`) rather than copied as-is, and no stray plain ``.json`` is
+    left behind. The plain bytes are exactly the compact JSON
+    :func:`serialize_record` compressed, so ``gzip.compress`` of them round-trips
+    through :func:`read_record`. Files already named ``*.json.gz`` (an upload that
+    preserved gzip) and every bookkeeping file (``_completed.jsonl``,
+    ``_failures.jsonl``, ``cache_manifest.json``, ``dataset-metadata.json``, ...)
+    are copied verbatim.
+
+    The newer-than guard and mtime semantics hold in BOTH paths: the destination
+    ``.json.gz`` mtime is set from the source file's mtime (``os.utime`` for the
+    re-gzipped case, ``shutil.copy2`` for the verbatim case), so an
+    equally-new/newer local ``.json.gz`` is never overwritten by an older
+    checkpoint copy on this or a later restore, and each per-video file counts
+    once as copied or skipped. Returns ``(copied, skipped)``.
+    """
+    import shutil  # local import: stdlib, keeps the import list minimal
+
+    copied = skipped = 0
+    if not src_dir or not os.path.isdir(src_dir):
+        return (0, 0)
+    for root, _dirs, names in os.walk(src_dir):
+        rel = os.path.relpath(root, src_dir)
+        dst_root = dst_dir if rel == "." else os.path.join(dst_dir, rel)
+        for name in names:
+            s = os.path.join(root, name)
+            src_mtime = os.path.getmtime(s)
+            if name.endswith(".mp4.json"):
+                # A Kaggle-decompressed per-video record: re-gzip it to the
+                # canonical output_key (``<name>.gz``) so the resume scan and
+                # read_record recognise it; never leave the plain .json in dst.
+                d = os.path.join(dst_root, name + ".gz")
+                if os.path.exists(d) and src_mtime <= os.path.getmtime(d):
+                    skipped += 1
+                    continue
+                os.makedirs(os.path.dirname(os.path.abspath(d)) or ".", exist_ok=True)
+                with open(s, "rb") as fh:
+                    gzipped = gzip.compress(fh.read())
+                with open(d, "wb") as fh:
+                    fh.write(gzipped)
+                os.utime(d, (src_mtime, src_mtime))  # keep the newer-than guard honest
+                copied += 1
+                continue
+            # Already-gzipped per-video files and all bookkeeping files: verbatim.
+            d = os.path.join(dst_root, name)
+            if os.path.exists(d) and src_mtime <= os.path.getmtime(d):
+                skipped += 1
+                continue
+            os.makedirs(os.path.dirname(os.path.abspath(d)) or ".", exist_ok=True)
+            shutil.copy2(s, d)
+            copied += 1
+    return (copied, skipped)
+
+
+# ---------------------------------------------------------------------------
+# Cache manifest (written BEFORE every checkpoint push)
+# ---------------------------------------------------------------------------
+#
+# cache_manifest.json is a small, derived summary of the whole cache: the config
+# and detector hashes, the library versions, and the current completed/present/
+# remaining/failure counts. It must sit in OUT_DIR at the time of every checkpoint
+# push so the partial Kaggle Dataset contains it alongside the per-video .json.gz
+# files, _completed.jsonl and _failures.jsonl (PLAN.md P3.2 checkpoint criterion).
+# These two functions are pure (no GPU/network): the notebook calls them
+# immediately before each publish_checkpoint and again in the summary cell. The
+# version strings and device are passed in so this stays importable without
+# ultralytics/torch.
+
+def build_cache_manifest(
+    *,
+    videos: Sequence[Mapping[str, Any]],
+    out_dir: str,
+    completed_manifest_path: str,
+    failures_path: str,
+    config_path: str,
+    config_sha256: str,
+    detector_sha256: str,
+    ultralytics_version: str,
+    torch_version: Optional[str] = None,
+    device: Optional[str] = None,
+    schema: str = SCHEMA,
+    cache_version: str = "v1",
+) -> Dict[str, Any]:
+    """Assemble the cache_manifest.json content from the current cache state.
+
+    Reads the completed manifest, the present ``.json.gz`` files and the failure
+    list under ``out_dir`` and returns the manifest dict. The remaining count uses
+    the same :func:`is_completed` rule as the resume scan (manifest entry AND file
+    present), so the summary agrees with what the loop actually did. Pure and
+    deterministic: re-running it on the same state yields the same dict, which is
+    what makes writing it before every push idempotent.
+    """
+    completed = load_completed(completed_manifest_path)
+    present = [f for f in os.listdir(out_dir) if f.endswith(".json.gz")] \
+        if os.path.isdir(out_dir) else []
+    remaining = [
+        v for v in videos if not is_completed(v["rel_path"], completed, out_dir)
+    ]
+    failures = load_failures(failures_path)
+    return {
+        "schema": schema,
+        "cache_version": cache_version,
+        "config_path": os.path.basename(config_path),
+        "config_sha256": config_sha256,
+        "detector_sha256": detector_sha256,
+        "ultralytics_version": ultralytics_version,
+        "torch_version": torch_version,
+        "device": str(device),
+        "total_videos_discovered": len(videos),
+        "completed": len(completed),
+        "files_present": len(present),
+        "remaining": len(remaining),
+        "failures": len(failures),
+    }
+
+
+def write_cache_manifest(path: str, manifest: Mapping[str, Any]) -> str:
+    """Write ``manifest`` to ``path`` as indented JSON, atomically.
+
+    Atomic (temp file then ``os.replace``) so a reader or a checkpoint push never
+    sees a half-written manifest. The JSON content is identical to a plain
+    ``json.dump(manifest, fh, indent=2)``; only the write is made atomic.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(dict(manifest), fh, indent=2)
+    os.replace(tmp, path)
+    return path
 
 
 # ---------------------------------------------------------------------------
